@@ -17,7 +17,8 @@ namespace {
 
 using namespace std::chrono_literals;
 
-constexpr size_t kTxBlock = 512; // reference bridge default block_size at 11520 Hz
+// 512 bytes = 48.9 ms at 10472.7 B/s (115200 baud, 2 stop bits, see Protocol.hpp).
+constexpr size_t kTxBlock = 512; // reference bridge default block_size at the radio rate
 
 int64_t NowMs()
 {
@@ -155,10 +156,18 @@ BridgeStatus Bridge::Status()
 void Bridge::LogStats()
 {
     const uint64_t rx = rxBytes_.load();
-    Log("stats: radio %s, serial in %.0f B/s, rx rate %.1f Hz, underruns %llu, tx %s",
-        serialFd_ >= 0 ? "connected" : "absent", (rx - statsLastRx_) / 10.0, audio_.EstimatedRxRate(),
-        (unsigned long long)audio_.Underruns(), txActive_ ? "ON" : "off");
+    const auto now = Clock::now();
+    const double seconds = statsLastAt_.time_since_epoch().count()
+        ? std::chrono::duration<double>(now - statsLastAt_).count() : 0.0;
+    const double rxRate = seconds > 0 ? double(rx - statsLastRx_) / seconds : 0.0;
+    Log("stats: radio %s, serial in %.0f B/s, rx rate %.1f Hz, underruns %llu, tx %s"
+        ", tx dropped %.2f s, tx write blocked %llu ms",
+        serialFd_ >= 0 ? "connected" : "absent", rxRate, audio_.EstimatedRxRate(),
+        (unsigned long long)audio_.Underruns(), txActive_ ? "ON" : "off",
+        double(txDroppedInput_.load()) / kDeviceSampleRate,
+        (unsigned long long)txWriteBlockedMs_.load());
     statsLastRx_ = rx;
+    statsLastAt_ = now;
 }
 
 // ---- CAT client side ------------------------------------------------------
@@ -295,13 +304,14 @@ std::string Bridge::CachedReply(const std::string& name)
 bool Bridge::SendCatCommand(const std::string& cmd, bool transmitting)
 {
     if (transmitting && ClassifyClientCommand(cmd) == ClientAction::PttOff) {
-        // A final 512-byte audio block takes 44.4 ms at 115200 8N1.
-        // Stop capture and allow it to finish, then separate the stream
-        // terminator from RX so firmware can leave its audio-input state.
+        // A final 512-byte audio block takes 48.9 ms at 10472.7 B/s.
+        // Stop capture and leave 200 ms of quiet (measured on firmware 2.00x:
+        // RX; sent 10 ms after the audio is often ignored), then separate the
+        // stream terminator from RX so firmware can leave its audio-input state.
         // tcflush followed by a combined ;RX; was unreliable on 2.00x;
         // tcdrain instead blocked the CH340/macOS path for ~3.3 seconds.
         txWanted_ = false;
-        std::this_thread::sleep_for(60ms);
+        std::this_thread::sleep_for(200ms);
         if (!SendToRadio(";")) {
             return false;
         }
@@ -447,6 +457,10 @@ void Bridge::WriterLoop()
     bool discardFirstBlock = false;
     Clock::time_point txStart;
     size_t txAudio = 0;
+    uint64_t txRingDropsAtStart = 0;
+    uint64_t txResamplerDropsAtStart = 0;
+    double txWriteSeconds = 0.0;
+    double txPeakFill = 0.0;
     std::vector<float> scratch(4096);
     std::vector<uint8_t> txBlock(kTxBlock);
     int64_t rxSinceMs = NowMs();
@@ -512,6 +526,10 @@ void Bridge::WriterLoop()
             discardFirstBlock = true;
             audio_.TxPeak();
             txAudio = 0;
+            txRingDropsAtStart = txIn_.Dropped();
+            txResamplerDropsAtStart = txResampler.Dropped();
+            txWriteSeconds = 0.0;
+            txPeakFill = 0.0;
             txStart = Clock::now();
             tx = true;
             txWanted_ = true;
@@ -519,17 +537,33 @@ void Bridge::WriterLoop()
             Log("ptt: TX");
             break;
         case ClientAction::PttOff: {
-            const double keyed = tx
+            const bool wasTx = tx;
+            const double keyed = wasTx
                 ? std::chrono::duration<double>(Clock::now() - txStart).count() : 0.0;
+            const uint64_t droppedInput = wasTx
+                ? (txIn_.Dropped() - txRingDropsAtStart)
+                    + (txResampler.Dropped() - txResamplerDropsAtStart)
+                : 0;
             tx = false;
             txWanted_ = false;
             txActive_ = false;
             txIn_.Clear();
             txResampler.Reset();
             rxSinceMs = NowMs();
+            if (wasTx) {
+                txDroppedInput_ += droppedInput;
+                txWriteBlockedMs_ += uint64_t(txWriteSeconds * 1000.0);
+            }
             Log("ptt: RX (keyed %.1f s: sent %.1f s audio, link %.0f B/s of %.0f, app peak %.2f)",
                 keyed, txAudio / kRadioTxRate,
                 keyed > 0 ? txAudio / keyed : 0.0, kRadioTxRate, audio_.TxPeak());
+            if (verbose_ && wasTx) {
+                Log("ptt: TX stats: %zu bytes (%.1f s), keyed %.1f s at %.0f B/s, "
+                    "dropped %.2f s input, write blocked %.0f ms, peak fill %.2f s",
+                    txAudio, txAudio / kRadioTxRate, keyed, kRadioTxRate,
+                    double(droppedInput) / kDeviceSampleRate,
+                    txWriteSeconds * 1000.0, txPeakFill / kDeviceSampleRate);
+            }
             if (endingTx) {
                 Log("radio: TX ended - resetting serial audio immediately");
                 beginRecovery(true);
@@ -637,6 +671,7 @@ void Bridge::WriterLoop()
             continue;
         }
 
+        txPeakFill = std::max(txPeakFill, double(txIn_.Size()) + txResampler.BufferedInput());
         size_t n;
         while ((n = txIn_.Pop(scratch.data(), scratch.size())) > 0) {
             for (size_t i = 0; i < n; ++i) {
@@ -657,9 +692,13 @@ void Bridge::WriterLoop()
             discardFirstBlock = false;
             continue;
         }
-        // Capture at 11520 Hz paces the reference. Here the 48 kHz device feeds
-        // a resampler at that rate; write each available block, without filler.
-        if (!WriteAll(serialFd_, txBlock.data(), txBlock.size())) {
+        // Capture paces the reference. The 48 kHz device feeds a resampler at
+        // kRadioTxRate, which matches the 2-stop-bit link's byte rate, so each
+        // 512-byte block needs the wire time the capture took to produce it.
+        const auto writeStarted = Clock::now();
+        const bool wrote = WriteAll(serialFd_, txBlock.data(), txBlock.size());
+        txWriteSeconds += std::chrono::duration<double>(Clock::now() - writeStarted).count();
+        if (!wrote) {
             radioDead_ = true;
             break;
         }

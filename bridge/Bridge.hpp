@@ -121,9 +121,12 @@ private:
 
     std::atomic<uint64_t> rxBytes_{0};
     std::atomic<uint64_t> txBytes_{0};
+    std::atomic<uint64_t> txDroppedInput_{0};   // 48 kHz capture samples dropped (ring or resampler full)
+    std::atomic<uint64_t> txWriteBlockedMs_{0}; // time spent inside blocking TX serial writes
 
     // Run thread only.
     uint64_t statsLastRx_ = 0;  // rxBytes_ at the previous stats line
+    Clock::time_point statsLastAt_{};
     std::string lastOpenError_; // last "cannot open" error logged, to avoid repeats
 };
 

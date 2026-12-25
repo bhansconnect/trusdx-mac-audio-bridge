@@ -18,12 +18,16 @@ public:
     {
     }
 
-    // Producer side. Returns how many items fit; the rest are dropped.
+    // Producer side. Returns how many items fit; the rest are dropped and counted.
     size_t Push(const T* src, size_t n)
     {
         const size_t w = w_.load(std::memory_order_relaxed);
         const size_t r = r_.load(std::memory_order_acquire);
-        n = std::min(n, buf_.size() - (w - r));
+        const size_t space = buf_.size() - (w - r);
+        if (n > space) {
+            dropped_.fetch_add(n - space, std::memory_order_relaxed);
+            n = space;
+        }
         for (size_t i = 0; i < n; ++i) {
             buf_[(w + i) & mask_] = src[i];
         }
@@ -55,11 +59,15 @@ public:
         return w_.load(std::memory_order_acquire) - r_.load(std::memory_order_acquire);
     }
 
+    // Producer-side items rejected because the ring was full.
+    uint64_t Dropped() const { return dropped_.load(std::memory_order_relaxed); }
+
 private:
     std::vector<T> buf_;
     const size_t mask_;
     std::atomic<size_t> w_{0};
     std::atomic<size_t> r_{0};
+    std::atomic<uint64_t> dropped_{0};
 };
 
 } // namespace trusdx

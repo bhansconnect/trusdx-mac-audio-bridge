@@ -2,9 +2,11 @@
 
 #include "Protocol.hpp"
 #include "Resampler.hpp"
+#include "SpscRing.hpp"
 #include "TimelineRing.hpp"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -140,6 +142,37 @@ static void TestResamplerTx()
     const auto stop = RunResampler(in, outRate, 8000, 480000);
     Measure(stop, outRate, &f, &rms);
     CHECK(rms < 0.5 / std::sqrt(2) * 0.01); // > 40 dB down
+
+    // 2-stop-bit link rate: still exactly 1500 Hz and full 10 s of audio.
+    const double linkRate = kRadioTxRate;
+    CHECK(std::fabs(linkRate - 115200.0 / 11.0) < 1e-9);
+    const auto link = RunResampler(in, linkRate, 1500, 480000);
+    CHECK(std::fabs(double(link.size()) - linkRate * 10.0) < 200);
+    Measure(link, linkRate, &f, &rms);
+    CHECK(std::fabs(f - 1500) < 1);
+    CHECK(std::fabs(rms - 0.5 / std::sqrt(2)) < 0.01);
+}
+
+static void TestDropCounters()
+{
+    SpscRing<float> ring(8);
+    float in[10];
+    for (int i = 0; i < 10; ++i) in[i] = float(i);
+    CHECK(ring.Push(in, 10) == 8);
+    CHECK(ring.Dropped() == 2);
+    float out[8];
+    CHECK(ring.Pop(out, 8) == 8);
+    CHECK(ring.Push(in, 10) == 8);
+    CHECK(ring.Dropped() == 4);
+
+    // Resampler capacity is 1 << 17 input samples (minus the filter history).
+    Resampler rs(48000.0 / kRadioTxRate);
+    for (size_t i = 0; i < (1 << 17); ++i) rs.Push(0.0f);
+    const uint64_t overflowed = rs.Dropped();
+    CHECK(overflowed > 0 && overflowed < 256);
+    rs.Push(0.0f);
+    rs.Push(0.0f);
+    CHECK(rs.Dropped() == overflowed + 2);
 }
 
 static void TestTimelineRing()
@@ -200,6 +233,7 @@ int main()
     TestSampleConversion();
     TestResamplerRx();
     TestResamplerTx();
+    TestDropCounters();
     TestTimelineRing();
     if (gFailures == 0) {
         std::printf("all tests passed\n");

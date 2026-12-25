@@ -52,8 +52,13 @@ public:
     {
         if (buf_.size() < buf_.capacity()) {
             buf_.push_back(x);
+        } else {
+            ++dropped_;
         }
     }
+
+    // Input samples rejected because the input buffer was full.
+    uint64_t Dropped() const { return dropped_; }
 
     // Produces one output sample, or returns false if more input is needed.
     bool Pop(float* y)
@@ -131,6 +136,7 @@ private:
     double step_;
     int width_ = 0;
     double pos_ = 0.0;
+    uint64_t dropped_ = 0;
     std::vector<float> table_;
     std::vector<float> buf_;
 };
