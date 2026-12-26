@@ -119,10 +119,10 @@ easily if driven too hard.
 
 `--tx-gain` and `--rx-rate` must be numbers greater than zero, and `--tx-timeout`
 whole seconds from 1 to 86400. An invalid value prints an error and the usage
-text, and the bridge exits with status 2. `--freq-trim-ppm` shifts `FA` setters
-sent to the radio by `1 + PPM/1e6` and inverse-shifts incoming `FA`/`IF` replies,
-so clients still see their requested dial while the radio is tuned high (default
-0 leaves frequencies unchanged).
+text, and the bridge exits with status 2. `--freq-trim-ppm` (within ±1000 ppm)
+shifts `FA` setters sent to the radio by `1 + PPM/1e6` and inverse-shifts
+incoming `FA`/`IF` replies, so clients still see their requested dial while the
+radio is tuned high (default 0 leaves frequencies unchanged).
 
 Autodetection selects the first `/dev/cu.wchusbserial*` match, falling back to
 the first `/dev/cu.usbserial*` match. It does not probe devices to identify the

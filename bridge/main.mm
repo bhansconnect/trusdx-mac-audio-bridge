@@ -108,8 +108,8 @@ bool ParseArgs(int argc, char** argv, trusdx::Options* options, bool* headless)
             const char* text = value();
             char* end = nullptr;
             const double v = std::strtod(text, &end);
-            if (end == text || *end != '\0' || !std::isfinite(v)) {
-                BadValue("--freq-trim-ppm", text, "a finite number of ppm");
+            if (end == text || *end != '\0' || !std::isfinite(v) || std::fabs(v) > 1000.0) {
+                BadValue("--freq-trim-ppm", text, "a finite number, -1000 to 1000 ppm");
                 return false;
             }
             options->freqTrimPpm = v;
