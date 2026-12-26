@@ -149,3 +149,10 @@ add_executable(trusdx_recovery_tests
 target_link_libraries(trusdx_recovery_tests PRIVATE bridge_core)
 add_test(NAME trusdx_recovery_tests COMMAND trusdx_recovery_tests)
 set_tests_properties(trusdx_recovery_tests PROPERTIES TIMEOUT 60)
+
+# Radio reference frequency trim: client dial vs trimmed radio dial, FA/IF replies.
+add_executable(trusdx_freq_trim_tests
+  tests/test_freq_trim.cpp bridge/Bridge.cpp bridge/Ports.cpp)
+target_link_libraries(trusdx_freq_trim_tests PRIVATE bridge_core)
+add_test(NAME trusdx_freq_trim_tests COMMAND trusdx_freq_trim_tests)
+set_tests_properties(trusdx_freq_trim_tests PROPERTIES TIMEOUT 40)

@@ -146,4 +146,9 @@ bool IsStatusSetter(const std::string& cmd);
 std::string CachedStatusReply(const std::string& cmd, const std::string& frequency,
     const std::string& mode, const std::string& info, bool transmitting);
 
+// Radio reference trim: positive ppm tunes the radio dial above the client dial.
+// FA setters are shifted on the way to the radio; FA/IF replies are shifted back.
+std::string ApplyFrequencyTrim(const std::string& cmd, double ppm);
+std::string RemoveFrequencyTrim(const std::string& frame, double ppm);
+
 } // namespace trusdx

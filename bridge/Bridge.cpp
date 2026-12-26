@@ -396,23 +396,24 @@ void Bridge::HandleRadioFrame(const std::string& frame)
     if (!IsPlausibleCatFrame(frame)) {
         return;
     }
-    const std::string name = CommandName(frame);
-    if (frame.size() > 3) {
+    const std::string clientFrame = RemoveFrequencyTrim(frame, options_.freqTrimPpm);
+    const std::string name = CommandName(clientFrame);
+    if (clientFrame.size() > 3) {
         std::lock_guard<std::mutex> lock(cacheMu_);
-        cache_[name] = frame;
+        cache_[name] = clientFrame;
     }
     if (verbose_) {
-        Log("radio CAT <- radio %s", frame.c_str());
+        Log("radio CAT <- radio %s", clientFrame.c_str());
     }
     const int64_t now = NowMs();
-    const bool uaReject = frame == "?;" && now - lastUaSentMs_ < 500;
+    const bool uaReject = clientFrame == "?;" && now - lastUaSentMs_ < 500;
     if (uaReject) {
         audioRejected_ = true;
     }
     if (!forwardToClient_) {
         return;
     }
-    if (name == "UA" || frame == "?;") {
+    if (name == "UA" || clientFrame == "?;") {
         const int64_t clientUaAt = lastClientUaMs_.load(std::memory_order_relaxed);
         const int64_t clientCmdAt = lastClientForwardMs_.load(std::memory_order_relaxed);
         const int64_t recoveryAt = recoveryStartedMs_.load(std::memory_order_relaxed);
@@ -429,7 +430,7 @@ void Bridge::HandleRadioFrame(const std::string& frame)
             return;
         }
     }
-    pty_.Write(frame);
+    pty_.Write(clientFrame);
 }
 
 void Bridge::InitRadio()
@@ -566,10 +567,11 @@ void Bridge::WriterLoop()
                     cache_[CommandName(cmd)] = cmd;
                 }
                 lastClientForwardMs_ = NowMs();
+                const std::string radioCmd = ApplyFrequencyTrim(cmd, options_.freqTrimPpm);
                 if (verbose_) {
-                    Log("radio CAT -> radio %s (during recovery)", cmd.c_str());
+                    Log("radio CAT -> radio %s (during recovery)", radioCmd.c_str());
                 }
-                SendToRadio(cmd);
+                SendToRadio(radioCmd);
                 return;
             }
             replyFromCache(cmd);
@@ -589,10 +591,11 @@ void Bridge::WriterLoop()
                 lastClientUaMs_ = NowMs();
             }
         }
+        const std::string radioCmd = ApplyFrequencyTrim(cmd, options_.freqTrimPpm);
         if (verbose_) {
-            Log("radio CAT -> radio %s", cmd.c_str());
+            Log("radio CAT -> radio %s", radioCmd.c_str());
         }
-        if (!SendCatCommand(cmd, tx)) {
+        if (!SendCatCommand(radioCmd, tx)) {
             return;
         }
         switch (action) {

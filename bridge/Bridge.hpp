@@ -23,6 +23,7 @@ struct Options {
     bool speaker = false;                   // keep the radio's speaker on (UA1)
     double rxRate = kRadioRxRateNominal;
     float txGain = 1.0f;
+    double freqTrimPpm = 0.0; // positive: radio dial above client dial
     int txTimeoutSec = 180;
     bool verbose = false;
 };

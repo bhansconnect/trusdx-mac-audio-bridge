@@ -38,6 +38,7 @@ void Usage()
         "  --tx-gain X        scale transmit audio (default 1.0)\n"
         "  --tx-timeout SEC   force RX after this long keyed (default 180)\n"
         "  --rx-rate HZ       nominal radio receive sample rate (default 7812.5)\n"
+        "  --freq-trim-ppm PPM  tune radio higher by PPM vs client dial (default 0)\n"
         "  -v, --verbose      log virtual CAT reads/writes, radio CAT and stats\n");
 }
 
@@ -103,6 +104,15 @@ bool ParseArgs(int argc, char** argv, trusdx::Options* options, bool* headless)
                 return false;
             }
             options->rxRate = v;
+        } else if (arg == "--freq-trim-ppm") {
+            const char* text = value();
+            char* end = nullptr;
+            const double v = std::strtod(text, &end);
+            if (end == text || *end != '\0' || !std::isfinite(v)) {
+                BadValue("--freq-trim-ppm", text, "a finite number of ppm");
+                return false;
+            }
+            options->freqTrimPpm = v;
         } else if (arg == "-v" || arg == "--verbose") {
             options->verbose = true;
         } else if (arg.rfind("-psn_", 0) == 0) {

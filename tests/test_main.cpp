@@ -175,6 +175,28 @@ static void TestDropCounters()
     CHECK(rs.Dropped() == overflowed + 2);
 }
 
+static void TestFrequencyTrim()
+{
+    const std::string fa = "FA00014074000;";
+    const std::string radioFa = "FA00014074023;";
+    const std::string info = "IF0001407400000000+000000000020000000;";
+    std::string radioInfo = info;
+    radioInfo.replace(2, 11, "00014074023");
+
+    CHECK(ApplyFrequencyTrim(fa, 1.6) == radioFa);
+    CHECK(RemoveFrequencyTrim(radioFa, 1.6) == fa);
+    CHECK(RemoveFrequencyTrim(radioInfo, 1.6) == info);
+    CHECK(ApplyFrequencyTrim(fa, -2.0) == "FA00014073972;");
+    CHECK(RemoveFrequencyTrim("FA00014073972;", -2.0) == fa);
+    CHECK(ApplyFrequencyTrim(fa, 0.0) == fa);
+    CHECK(RemoveFrequencyTrim(radioFa, 0.0) == radioFa);
+    CHECK(ApplyFrequencyTrim("FA;", 1.6) == "FA;");
+    CHECK(ApplyFrequencyTrim("MD2;", 1.6) == "MD2;");
+    CHECK(ApplyFrequencyTrim("FA0001407400a;", 1.6) == "FA0001407400a;");
+    CHECK(RemoveFrequencyTrim("IFbad;", 1.6) == "IFbad;");
+    CHECK(RemoveFrequencyTrim("FA0001407400a;", 1.6) == "FA0001407400a;");
+}
+
 static void TestTimelineRing()
 {
     static TimelineRing ring;
@@ -234,6 +256,7 @@ int main()
     TestResamplerRx();
     TestResamplerTx();
     TestDropCounters();
+    TestFrequencyTrim();
     TestTimelineRing();
     if (gFailures == 0) {
         std::printf("all tests passed\n");

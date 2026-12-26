@@ -113,12 +113,16 @@ easily if driven too hard.
 --tx-gain X        scale transmit audio (default 1.0)
 --tx-timeout SEC   force RX after this long keyed (default 180)
 --rx-rate HZ       nominal radio receive sample rate (default 7812.5)
+--freq-trim-ppm PPM  tune radio higher by PPM vs client dial (default 0)
 -v, --verbose      log virtual CAT reads/writes, radio CAT and periodic stats
 ```
 
 `--tx-gain` and `--rx-rate` must be numbers greater than zero, and `--tx-timeout`
 whole seconds from 1 to 86400. An invalid value prints an error and the usage
-text, and the bridge exits with status 2.
+text, and the bridge exits with status 2. `--freq-trim-ppm` shifts `FA` setters
+sent to the radio by `1 + PPM/1e6` and inverse-shifts incoming `FA`/`IF` replies,
+so clients still see their requested dial while the radio is tuned high (default
+0 leaves frequencies unchanged).
 
 Autodetection selects the first `/dev/cu.wchusbserial*` match, falling back to
 the first `/dev/cu.usbserial*` match. It does not probe devices to identify the
