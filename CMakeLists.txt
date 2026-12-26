@@ -141,3 +141,11 @@ add_executable(trusdx_long_tx_tests
 target_link_libraries(trusdx_long_tx_tests PRIVATE bridge_core)
 add_test(NAME trusdx_long_tx_tests COMMAND trusdx_long_tx_tests)
 set_tests_properties(trusdx_long_tx_tests PROPERTIES TIMEOUT 200)
+
+# Post-TX recovery follow-ups: Fake It restore during reset, delayed UA reply
+# suppression through RX resume + grace, late-recovery logging.
+add_executable(trusdx_recovery_tests
+  tests/test_recovery.cpp bridge/Bridge.cpp bridge/Ports.cpp)
+target_link_libraries(trusdx_recovery_tests PRIVATE bridge_core)
+add_test(NAME trusdx_recovery_tests COMMAND trusdx_recovery_tests)
+set_tests_properties(trusdx_recovery_tests PROPERTIES TIMEOUT 60)

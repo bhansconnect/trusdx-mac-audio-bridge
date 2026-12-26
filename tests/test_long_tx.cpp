@@ -3,7 +3,7 @@
 // than real time by the same factor so 120 s of audio fits in ~20 s of wall
 // time. This catches the bridge silently overflowing txIn_/txResampler when the
 // link cannot carry 11520 B/s, and exercises post-TX recovery with a radio that
-// takes 700 ms to start sending receive samples again.
+// withholds receive samples past the first recovery wait so the retry runs.
 #include "Bridge.hpp"
 #include "Config.hpp"
 
@@ -250,13 +250,13 @@ int main()
                 "sustained TX dropped audio: the bridge could not deliver the captured stream");
 
             // Recovery sequence: UA0; then UA1/UA2;, then RX;. Withhold receive
-            // samples for 700 ms (observed radio backlog after long TX is ~0.8 s);
-            // the immediate 500 ms wait fails and HEAD's immediate retry must run.
+            // samples for 1200 ms, past the 800 ms first wait (observed radio backlog
+            // after long TX is ~0.8 s), so the immediate retry must run.
             radio->SetRate(20'000'000.0); // let the remaining commands through promptly
             const size_t recoverStart = radio->WaitFor(";RX;UA0;UA2;RX;", 2000, endMarker);
             Check(recoverStart != std::string::npos, "incomplete recovery sequence");
             const size_t recoverEnd = recoverStart + std::strlen(";RX;UA0;UA2;RX;");
-            std::this_thread::sleep_for(700ms);
+            std::this_thread::sleep_for(1200ms);
             // Simulate continuous receive samples once the radio resumes. Keep
             // them coming so the retry's WaitAudio sees audio arriving after its
             // own RX; command.
