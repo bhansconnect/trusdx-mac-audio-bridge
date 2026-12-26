@@ -179,6 +179,11 @@ clamped and converted to signed 16-bit values, then encoded as
 `128 + sample // 256` with floor division. Sample value `0x3B` is replaced with
 `0x3A` because a semicolon would terminate the stream.
 
+If the serial link cannot keep up with the TX rate and captured samples are
+dropped, the bridge logs a `ptt: warning` with the dropped audio duration at the
+end of the transmission; verbose mode adds per-transmission write timing and
+buffer diagnostics.
+
 ### CAT handling
 
 CAT commands are semicolon-terminated; incoming carriage returns and newlines
