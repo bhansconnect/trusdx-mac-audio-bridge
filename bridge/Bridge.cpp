@@ -639,6 +639,11 @@ void Bridge::WriterLoop()
                 Log("ptt: RX (keyed %.1f s: sent %.1f s audio, link %.0f B/s of %.0f, app peak %.2f)",
                     keyed, txAudio / kRadioTxRate,
                     keyed > 0 ? txAudio / keyed : 0.0, kRadioTxRate, audio_.TxPeak());
+                if (droppedInput > 0) {
+                    Log("ptt: warning: dropped %.2f s of captured audio - the serial link "
+                        "could not sustain %.0f B/s",
+                        double(droppedInput) / kDeviceSampleRate, kRadioTxRate);
+                }
                 if (verbose_) {
                     Log("ptt: TX stats: %zu bytes (%.1f s), keyed %.1f s at %.0f B/s, "
                         "dropped %.2f s input, write blocked %.0f ms, peak fill %.2f s",
