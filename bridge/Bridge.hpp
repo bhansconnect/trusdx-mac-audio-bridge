@@ -21,6 +21,7 @@ struct Options {
     std::string port;                       // empty: auto-detect
     std::string catLink = "/tmp/trusdx-cat"; // where the CAT client connects
     bool speaker = false;                   // keep the radio's speaker on (UA1)
+    Firmware firmware = Firmware::Classic;  // classic 2.00x (default) or nG§9 profile
     double rxRate = kRadioRxRateNominal;
     float txGain = 1.0f;
     int txTimeoutSec = 180;
@@ -71,6 +72,7 @@ private:
     void Enqueue(const std::string& cmd);
     std::string CachedReply(const std::string& name);
     bool SendCatCommand(const std::string& cmd, bool transmitting);
+    bool IsNg() const { return options_.firmware == Firmware::Ng; }
     const char* AudioModeCommand() const { return speaker_ ? "UA1;" : "UA2;"; }
     void SendAudioMode(const std::string& prefix = "");
     bool WaitForAudio(std::chrono::milliseconds timeout);
@@ -84,6 +86,7 @@ private:
     SpscRing<float> txIn_{1 << 17};
     std::atomic<bool> txWanted_{false}; // PTT requested by the client
     std::atomic<bool> txActive_{false}; // radio is keyed and streaming our audio
+    std::atomic<bool> txAudioError_{false}; // nG "E;" while keyed: abort feed
 
     AudioLink audio_;
     CatPty pty_;

@@ -13,7 +13,26 @@
 
 namespace trusdx {
 
-int OpenSerial(const std::string& path, std::string* error)
+void ConfigureSerialTermios(termios* t, SerialFraming framing)
+{
+    cfmakeraw(t);
+    t->c_cflag &= ~(CSIZE | PARENB | CSTOPB | CRTSCTS);
+    // Classic 2.00x: 2 stop bits pace TX audio at 115200/11 = 10472.7 B/s. With
+    // 8N1, 11520 B/s is exactly 100% of the line and sustained TX overruns the
+    // radio's input (dropped samples and RX;). The 2.00x receiver ignores the
+    // extra idle bit.
+    // nG: the §9 wire contract is 115200 8N1. Its 4808 B/s TX pace is enforced
+    // by the host pacer, not by stop bits, leaving ~58% line headroom.
+    t->c_cflag |= CS8 | CLOCAL | CREAD;
+    if (framing == SerialFraming::EightN2) {
+        t->c_cflag |= CSTOPB;
+    }
+    t->c_cc[VMIN] = 1;
+    t->c_cc[VTIME] = 0;
+    cfsetspeed(t, B115200);
+}
+
+int OpenSerial(const std::string& path, SerialFraming framing, std::string* error)
 {
     const int fd = open(path.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
@@ -35,15 +54,7 @@ int OpenSerial(const std::string& path, std::string* error)
     if (tcgetattr(fd, &t) < 0) {
         return fail("tcgetattr");
     }
-    cfmakeraw(&t);
-    t.c_cflag &= ~(CSIZE | PARENB | CSTOPB | CRTSCTS);
-    // 2 stop bits pace TX audio at 115200/11 = 10472.7 B/s. With 8N1, 11520 B/s
-    // is exactly 100% of the line and sustained TX overruns the radio's input
-    // (dropped samples and RX;). The 2.00x 8N1 receiver ignores the extra idle bit.
-    t.c_cflag |= CS8 | CLOCAL | CREAD | CSTOPB;
-    t.c_cc[VMIN] = 1;
-    t.c_cc[VTIME] = 0;
-    cfsetspeed(&t, B115200);
+    ConfigureSerialTermios(&t, framing);
     if (tcsetattr(fd, TCSANOW, &t) < 0) {
         return fail("tcsetattr");
     }

@@ -2,6 +2,7 @@
 
 #include "Config.hpp"
 #include "Log.hpp"
+#include "TxPacer.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -19,6 +20,12 @@ using namespace std::chrono_literals;
 
 // 512 bytes = 48.9 ms at 10472.7 B/s (115200 baud, 2 stop bits, see Protocol.hpp).
 constexpr size_t kTxBlock = 512; // reference bridge default block_size at the radio rate
+
+// nG post-TX RX confirmation: check promptly (dead-time target is <=150 ms),
+// then retry the receive stream a few times before the watchdog takes over.
+constexpr int64_t kNgRxConfirmMs = 200;
+constexpr int64_t kNgRxRetryIntervalMs = 300;
+constexpr int kNgRxMaxRetries = 4;
 
 // Radio backlog after a long TX is ~0.8 s; allow it before retrying.
 constexpr int64_t kFirstRecoveryWaitMs = 800;
@@ -206,7 +213,8 @@ bool Bridge::OpenRadio()
         return false;
     }
     std::string error;
-    const int fd = OpenSerial(path, &error);
+    const SerialFraming framing = IsNg() ? SerialFraming::EightN1 : SerialFraming::EightN2;
+    const int fd = OpenSerial(path, framing, &error);
     if (fd < 0) {
         if (error != lastOpenError_) {
             Log("radio: cannot open %s: %s", path.c_str(), error.c_str());
@@ -310,6 +318,16 @@ std::string Bridge::CachedReply(const std::string& name)
 bool Bridge::SendCatCommand(const std::string& cmd, bool transmitting)
 {
     if (transmitting && ClassifyClientCommand(cmd) == ClientAction::PttOff) {
+        if (IsNg()) {
+            // nG unkey is normally sequenced by WriterLoop behind the paced
+            // tail (`;` + client unkey + UA mode). This path is only the
+            // shutdown fallback: end the stream and unkey without host sleeps.
+            txWanted_ = false;
+            if (!SendToRadio(";")) {
+                return false;
+            }
+            return SendToRadio(cmd);
+        }
         // A final 512-byte audio block takes 48.9 ms at 10472.7 B/s.
         // Stop capture and leave 200 ms of quiet (measured on firmware 2.00x:
         // RX; sent 10 ms after the audio is often ignored), then separate the
@@ -388,6 +406,18 @@ void Bridge::HandleRadioFrame(const std::string& frame)
     if (!IsPlausibleCatFrame(frame)) {
         return;
     }
+    // nG answers TX audio with E; per byte when streaming is off (the radio
+    // keyed its microphone path). Never leak E; to CAT; abort the feed.
+    if (IsNg() && frame == "E;") {
+        if (verbose_) {
+            Log("radio CAT <- radio E;");
+        }
+        if (txActive_.load(std::memory_order_relaxed)) {
+            txAudioError_.store(true, std::memory_order_relaxed);
+            queueCv_.notify_all();
+        }
+        return;
+    }
     const std::string name = CommandName(frame);
     if (frame.size() > 3) {
         std::lock_guard<std::mutex> lock(cacheMu_);
@@ -414,9 +444,16 @@ void Bridge::HandleRadioFrame(const std::string& frame)
             || awaitRxResume_.load(std::memory_order_relaxed)
             || now < uaSuppressUntilMs_.load(std::memory_order_relaxed)
             || uaReject;
+        // nG: while keyed or in TX-to-RX confirmation, any radio UA/? is an
+        // internal reply (client queries are answered from cache), never CAT.
+        const bool ngInternal = IsNg()
+            && (txActive_.load(std::memory_order_relaxed)
+                || recoveringAudio_.load(std::memory_order_relaxed)
+                || awaitRxResume_.load(std::memory_order_relaxed));
         // Hide late internal UA/? replies through RX resume + grace; a UA frame
         // is only forwarded in answer to a client UA query.
-        const bool hide = name == "UA" ? !clientUa : (internalReply && !clientUa && !clientCmd);
+        const bool hide = name == "UA" ? (!clientUa || ngInternal)
+                                       : (ngInternal || (internalReply && !clientUa && !clientCmd));
         if (hide) {
             return;
         }
@@ -492,7 +529,11 @@ void Bridge::WriterLoop()
 {
     InitRadio();
 
-    Resampler txResampler(kDeviceSampleRate / kRadioTxRate);
+    const bool ng = IsNg();
+    const double txRate = ng ? kNgRadioTxRate : kRadioTxRate;
+    Resampler txResampler(kDeviceSampleRate / txRate,
+        ng ? kNgTxResamplerCutoff : 0.9,
+        ng ? kNgTxResamplerHalfTaps : 16);
     bool tx = false;
     bool discardFirstBlock = false;
     Clock::time_point txStart;
@@ -501,6 +542,21 @@ void Bridge::WriterLoop()
     std::vector<uint8_t> txBlock(kTxBlock);
     int64_t rxSinceMs = NowMs();
     int64_t lastRecoveryMs = NowMs() - 5000;
+
+    // nG profile state (unused in classic mode).
+    TxPacer ngPacer(kNgRadioTxRate, kNgTxMaxLeadSec, kNgTxMaxWriteBytes);
+    Clock::time_point ngPacerStart;
+    Clock::time_point ngNextPump;
+    const auto ngPumpInterval = std::chrono::duration_cast<Clock::duration>(
+        std::chrono::duration<double>(double(kNgTxBlockBytes) / kNgRadioTxRate));
+    bool ngEnding = false;       // paced 0x80 tail after unkey
+    size_t ngPreambleRemaining = 0;
+    size_t ngTailRemaining = 0;
+    std::string ngUnkeyCmd;      // client's unkey command, queued after the tail
+    bool ngWaitingRx = false;    // post-TX receive confirmation/retry state
+    int ngRxRetries = 0;
+    int64_t ngNextRxCheckMs = 0;
+    uint64_t ngFillerBytes = 0;
 
     enum class Recovery { None, DisableAudio, EnableAudio, ReassertRx, WaitAudio };
     Recovery recovery = Recovery::None;
@@ -522,6 +578,7 @@ void Bridge::WriterLoop()
         recovery = Recovery::DisableAudio;
         recoveryDeadlineMs = NowMs() + 50;
     };
+    auto inReset = [&] { return recovery != Recovery::None || ngWaitingRx; };
     auto canHandleDuringRecovery = [](const std::string& cmd) {
         // Status setters (e.g. Fake It's restore FA) are handled here too.
         return cmd == "FA;" || cmd == "MD;" || cmd == "IF;" || cmd == "RX;"
@@ -540,9 +597,50 @@ void Bridge::WriterLoop()
         pty_.Write(reply);
     };
 
+    auto startNgConfirm = [&](int64_t nowMs) {
+        ngWaitingRx = true;
+        ngRxRetries = 0;
+        ngNextRxCheckMs = nowMs + kNgRxConfirmMs;
+        recoveringAudio_ = true;
+        awaitRxResume_ = true;
+        recoveryAudioSinceMs_.store(nowMs, std::memory_order_relaxed);
+        recoveryStartedMs_.store(nowMs, std::memory_order_relaxed);
+        recoveryFailedAtMs_.store(0, std::memory_order_relaxed);
+        audioModeChanged_ = false;
+        lastRecoveryMs = nowMs;
+        lastUaSentMs_ = nowMs;
+        parser_.ArmNgEcho();
+    };
+
+    // Ends an nG transmission: the 0x80 tail has been queued (or the stream is
+    // being aborted), so put `;` + unkey + UA mode directly behind the audio in
+    // one FIFO write and start the short receive confirmation.
+    auto finishNgUnkey = [&](bool aborted) {
+        const std::string unkey = ngUnkeyCmd.empty() ? std::string("RX;") : ngUnkeyCmd;
+        const int64_t nowMs = NowMs();
+        lastUaSentMs_ = nowMs;
+        if (verbose_ && aborted) {
+            Log("ptt: TX audio rejected by radio - aborting stream");
+        }
+        if (!SendToRadio(";" + unkey + AudioModeCommand())) {
+            return;
+        }
+        lastTxEndMs_ = nowMs;
+        ngTailRemaining = 0;
+        ngPreambleRemaining = 0;
+        ngEnding = false;
+        tx = false;
+        txActive_ = false;
+        txWanted_ = false;
+        txIn_.Clear();
+        txResampler.Reset();
+        rxSinceMs = nowMs;
+        startNgConfirm(nowMs);
+    };
+
     auto sendCommand = [&](const std::string& cmd) {
         const auto action = ClassifyClientCommand(cmd);
-        if (recovery != Recovery::None) {
+        if (inReset()) {
             if (cmd == "RX;") {
                 // RX is already satisfied; do not let redundant unkeys delay polls.
                 return;
@@ -580,15 +678,20 @@ void Bridge::WriterLoop()
         if (verbose_) {
             Log("radio CAT -> radio %s", cmd.c_str());
         }
-        if (!SendCatCommand(cmd, tx)) {
-            return;
+        // nG unkey is deferred until the paced tail has been written: finishNgUnkey
+        // emits `;` + the client's unkey + UA mode FIFO behind the audio.
+        if (!(ng && endingTx)) {
+            if (!SendCatCommand(cmd, tx)) {
+                return;
+            }
         }
         switch (action) {
         case ClientAction::PttOn:
-            // Reference: restart capture and read/discard one 512-frame block.
+            // Classic reference: restart capture and read/discard one 512-frame
+            // block. nG instead starts with ~150 ms of 0x80 lead through the pacer.
             txIn_.Clear();
             txResampler.Reset();
-            discardFirstBlock = true;
+            discardFirstBlock = !ng;
             audio_.TxPeak();
             lastTxEndMs_ = 0;
             txAudio = 0;
@@ -596,6 +699,21 @@ void Bridge::WriterLoop()
             tx = true;
             txWanted_ = true;
             txActive_ = true;
+            txAudioError_.store(false, std::memory_order_relaxed);
+            if (ng) {
+                // The receiver stops streaming while keyed; leave RX audio mode
+                // so an nG "E;" reply during TX is parsed as a CAT frame. Audio
+                // resumes on the "US" header after unkey.
+                parser_.Reset();
+                ngPacer.Reset();
+                ngPacerStart = txStart;
+                ngNextPump = txStart;
+                ngPreambleRemaining = kNgTxPreambleBytes;
+                ngTailRemaining = 0;
+                ngEnding = false;
+                ngUnkeyCmd.clear();
+                ngFillerBytes = 0;
+            }
             Log("ptt: TX");
             break;
         case ClientAction::PttOff: {
@@ -612,14 +730,27 @@ void Bridge::WriterLoop()
                 lastTxEndMs_ = NowMs();
                 // Log only an actual TX handoff, never stale values on RX while idle.
                 Log("ptt: RX (keyed %.1f s: sent %.1f s audio, link %.0f B/s of %.0f, app peak %.2f)",
-                    keyed, txAudio / kRadioTxRate,
-                    keyed > 0 ? txAudio / keyed : 0.0, kRadioTxRate, audio_.TxPeak());
+                    keyed, txAudio / txRate,
+                    keyed > 0 ? txAudio / keyed : 0.0, txRate, audio_.TxPeak());
+                if (ng && verbose_ && ngFillerBytes > 0) {
+                    Log("ptt: nG pacer sent %llu silence bytes for capture underrun",
+                        (unsigned long long)ngFillerBytes);
+                }
             }
             txAudio = 0;
             if (endingTx) {
-                Log("radio: TX ended - resetting serial audio immediately");
-                beginRecovery(true);
-                retryPending = true;
+                if (ng) {
+                    // nG: keep the rate credit and append ~60 ms of 0x80 before
+                    // queueing `;` + unkey + UA mode FIFO behind the audio.
+                    ngEnding = true;
+                    ngUnkeyCmd = cmd;
+                    ngPreambleRemaining = 0;
+                    ngTailRemaining = kNgTxTailBytes;
+                } else {
+                    Log("radio: TX ended - resetting serial audio immediately");
+                    beginRecovery(true);
+                    retryPending = true;
+                }
             }
             break;
         }
@@ -637,11 +768,12 @@ void Bridge::WriterLoop()
 
     while (!sessionStop_ && !radioDead_) {
         // Like handle_cat(), process one complete command before each audio block.
+        // During the nG tail nothing may interleave between audio and `;RX;UA2;`.
         std::string cmd;
-        {
+        if (!ngEnding) {
             std::lock_guard<std::mutex> lock(queueMu_);
             // Preserve command order: setters and another TX wait for the reset.
-            if (!queue_.empty() && (recovery == Recovery::None
+            if (!queue_.empty() && (!inReset()
                     || canHandleDuringRecovery(queue_.front()))) {
                 cmd = queue_.front();
                 queue_.pop_front();
@@ -654,18 +786,68 @@ void Bridge::WriterLoop()
             break;
         }
 
+        if (ngEnding) {
+            // Drain the paced 0x80 tail; then append the unkey FIFO.
+            if (txAudioError_.exchange(false, std::memory_order_relaxed)) {
+                finishNgUnkey(true);
+                continue;
+            }
+            const auto now = Clock::now();
+            if (now >= ngNextPump) {
+                const double elapsed = std::chrono::duration<double>(now - ngPacerStart).count();
+                const size_t want = ngPacer.Take(elapsed, ngTailRemaining);
+                if (want > 0) {
+                    std::fill(txBlock.begin(), txBlock.begin() + want, 0x80);
+                    if (!WriteAll(serialFd_, txBlock.data(), want)) {
+                        radioDead_ = true;
+                        break;
+                    }
+                    ngTailRemaining -= want;
+                    txBytes_ += want;
+                }
+                ngNextPump += ngPumpInterval;
+                if (ngTailRemaining == 0) {
+                    finishNgUnkey(false);
+                    continue;
+                }
+            }
+            const auto waitUntil = ngNextPump;
+            if (Clock::now() < waitUntil) {
+                std::unique_lock<std::mutex> lock(queueMu_);
+                queueCv_.wait_until(lock, waitUntil, [&] {
+                    return sessionStop_ || radioDead_
+                        || txAudioError_.load(std::memory_order_relaxed);
+                });
+            }
+            continue;
+        }
+
         if (!tx) {
             const int64_t nowMs = NowMs();
-            if (recovery == Recovery::None && audioModeChanged_) {
+            if (recovery == Recovery::None && !ngWaitingRx && audioModeChanged_) {
                 Log("radio: applying speaker mode %s - resetting serial audio", AudioModeCommand());
-                beginRecovery(false);
+                if (ng) {
+                    // nG: no UA0/200 ms/50 ms cycle; re-assert the streaming mode
+                    // directly and confirm quickly.
+                    startNgConfirm(nowMs);
+                    SendToRadio(AudioModeCommand());
+                } else {
+                    beginRecovery(false);
+                }
             }
-            if (recovery == Recovery::None && lastAudioMs_ > 0
+            if (recovery == Recovery::None && !ngWaitingRx && lastAudioMs_ > 0
                 && nowMs - lastAudioMs_ > 2000
                 && nowMs - rxSinceMs > 1000 && nowMs - lastRecoveryMs > 5000) {
                 Log("radio: no receive audio for %.0f s - resetting serial audio",
                     (nowMs - lastAudioMs_) / 1000.0);
-                beginRecovery(false);
+                if (ng) {
+                    // Watchdog fallback for nG: re-assert RX + streaming without
+                    // the classic UA0 cycle; confirmation retries handle the rest.
+                    startNgConfirm(nowMs);
+                    SendToRadio(std::string("RX;") + AudioModeCommand());
+                } else {
+                    beginRecovery(false);
+                }
             }
             // Advance reset deadlines without sleeping through CAT status polls.
             // All serial writes stay here, so a queued TX cannot interrupt reset.
@@ -715,9 +897,45 @@ void Bridge::WriterLoop()
                     }
                 }
             }
+            if (ng && ngWaitingRx) {
+                // Prompt post-TX confirmation: audio resumed, or retry the
+                // receive stream quickly before the existing watchdog.
+                const bool resumed = lastAudioMs_ >= recoveryAudioSinceMs_.load();
+                if (resumed) {
+                    ngWaitingRx = false;
+                    recoveringAudio_ = false;
+                    awaitRxResume_ = false;
+                    ngRxRetries = 0;
+                } else if (nowMs >= ngNextRxCheckMs) {
+                    if (ngRxRetries < kNgRxMaxRetries) {
+                        ++ngRxRetries;
+                        lastUaSentMs_ = nowMs;
+                        parser_.ArmNgEcho();
+                        recoveringAudio_ = true;
+                        awaitRxResume_ = true;
+                        // First retry just re-asserts the streaming mode (UA2;/UA1;);
+                        // later retries also re-send RX; in case the radio stayed keyed.
+                        const std::string retry = ngRxRetries == 1
+                            ? std::string(AudioModeCommand())
+                            : std::string("RX;") + AudioModeCommand();
+                        if (verbose_) {
+                            Log("radio: re-asserting receive stream (attempt %d)", ngRxRetries);
+                        }
+                        SendToRadio(retry);
+                        ngNextRxCheckMs = nowMs + kNgRxRetryIntervalMs;
+                    } else {
+                        Log("radio: receive audio did not resume after TX retries");
+                        ngWaitingRx = false;
+                        recoveringAudio_ = false;
+                        recoveryFailedAtMs_.store(nowMs, std::memory_order_relaxed);
+                        // Keep awaitRxResume_ set: late UA replies stay hidden
+                        // until receive audio actually resumes (PR#3 behavior).
+                    }
+                }
+            }
             std::unique_lock<std::mutex> lock(queueMu_);
             queueCv_.wait_for(lock, 1ms, [&] {
-                return sessionStop_ || (!queue_.empty() && (recovery == Recovery::None
+                return sessionStop_ || (!queue_.empty() && (!inReset()
                     || canHandleDuringRecovery(queue_.front())));
             });
             continue;
@@ -726,6 +944,69 @@ void Bridge::WriterLoop()
         if (Clock::now() - txStart > std::chrono::seconds(options_.txTimeoutSec)) {
             Log("ptt: transmit timeout (%d s) - forcing RX", options_.txTimeoutSec);
             sendCommand("RX;");
+            continue;
+        }
+
+        if (ng) {
+            if (txAudioError_.exchange(false, std::memory_order_relaxed)) {
+                // Streaming is off: the radio answered E; per audio byte. Abort
+                // the feed and end the stream/unkey immediately (no tail).
+                Log("ptt: radio rejected TX audio (E;) - aborting");
+                txWanted_ = false;
+                txIn_.Clear();
+                txResampler.Reset();
+                ngUnkeyCmd = "RX;";
+                finishNgUnkey(true);
+                continue;
+            }
+            size_t n;
+            while ((n = txIn_.Pop(scratch.data(), scratch.size())) > 0) {
+                for (size_t i = 0; i < n; ++i) {
+                    txResampler.Push(scratch[i] * options_.txGain);
+                }
+            }
+            const auto now = Clock::now();
+            if (now >= ngNextPump) {
+                const double elapsed = std::chrono::duration<double>(now - ngPacerStart).count();
+                const size_t want = ngPacer.Take(elapsed, kNgTxMaxWriteBytes);
+                if (want > 0) {
+                    size_t filled = 0;
+                    if (ngPreambleRemaining > 0) {
+                        const size_t k = std::min(want, ngPreambleRemaining);
+                        std::fill(txBlock.begin(), txBlock.begin() + k, 0x80);
+                        filled += k;
+                        ngPreambleRemaining -= k;
+                    }
+                    while (filled < want) {
+                        float y;
+                        if (txResampler.Pop(&y)) {
+                            txBlock[filled++] = FloatToU8(y);
+                        } else {
+                            // Capture jitter / short app buffer: keep the slot
+                            // stream alive with silence rather than starving the ring.
+                            txBlock[filled++] = 0x80;
+                            ++ngFillerBytes;
+                        }
+                    }
+                    if (!WriteAll(serialFd_, txBlock.data(), want)) {
+                        radioDead_ = true;
+                        break;
+                    }
+                    txAudio += want;
+                    txBytes_ += want;
+                }
+                ngNextPump += ngPumpInterval;
+            }
+            const auto nowWait = Clock::now();
+            if (nowWait < ngNextPump) {
+                std::unique_lock<std::mutex> lock(queueMu_);
+                queueCv_.wait_until(lock, ngNextPump, [&] {
+                    return sessionStop_ || radioDead_ || !queue_.empty()
+                        || txAudioError_.load(std::memory_order_relaxed);
+                });
+            } else {
+                std::this_thread::yield();
+            }
             continue;
         }
 
@@ -759,7 +1040,14 @@ void Bridge::WriterLoop()
         txBytes_ += txBlock.size();
     }
 
-    if (tx && !radioDead_) {
+    if (ng) {
+        if ((tx || ngEnding) && !radioDead_) {
+            const std::string unkey = (ngEnding && !ngUnkeyCmd.empty())
+                ? ngUnkeyCmd : std::string("RX;");
+            SendToRadio(";");
+            SendToRadio(unkey);
+        }
+    } else if (tx && !radioDead_) {
         SendCatCommand("RX;", true);
     }
     txWanted_ = false;

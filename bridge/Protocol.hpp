@@ -10,11 +10,18 @@
 //   ;RX;                end the stream and return to receive
 // A ';' inside the audio would end the stream, so samples never use 0x3B.
 //
-// On 2.00x the radio plays each transmit sample when its byte arrives, up to
-// 11520 Hz; 11520 B/s is 100% of 115200 8N1 and long TX drops bytes (including
-// RX;). Two stop bits leave 11 bits per byte, spacing samples at 10472.7 Hz
-// with ~9% idle time; resampling to that rate keeps pitch unchanged.
-// nG consumes 4807.69 B/s and is not covered by this firmware-2.00x fix.
+// Two firmware profiles, explicitly selected (there is no reliable CAT firmware
+// version query):
+//   classic (2.00x, default): the radio plays each transmit sample when its byte
+//     arrives, up to 11520 Hz; 11520 B/s is 100% of 115200 8N1 and long TX drops
+//     bytes (including RX;). Two stop bits leave 11 bits per byte, spacing
+//     samples at 10472.7 Hz with ~9% idle time; resampling to that rate keeps
+//     pitch unchanged.
+//   ng (nG0.256+ §9 contract): 115200 8N1, radio consumes one byte per
+//     20 MHz/(64*65) = 4807.69 Hz hardware slot; feed 4808 B/s (one byte above
+//     the slot rate so the 256-byte ring tends to fill rather than run dry),
+//     band-limited below 2404 Hz, in 10-20 ms blocks with ~40 ms wire lead,
+//     ~150 ms 0x80 preamble, ~60 ms 0x80 tail, then `;RX;UA2;` FIFO.
 
 #include <cmath>
 #include <cstddef>
@@ -23,10 +30,33 @@
 
 namespace trusdx {
 
+enum class Firmware {
+    Classic,
+    Ng,
+};
+
 constexpr double kRadioBaud = 115200.0;
 constexpr int kRadioBitsPerByte = 11; // 8 data + 2 stop bits (CSTOPB on the radio port)
 constexpr double kRadioTxRate = kRadioBaud / kRadioBitsPerByte; // 10472.7 Hz
 constexpr double kRadioRxRateNominal = 7812.5;
+
+// nG hardware TX slot: 20 MHz / (64 * 65) = 4807.6923 B/s. The vendor recipe
+// specifies 4808 B/s host pacing for the 8N1 nG profile.
+constexpr double kNgHardwareSlotRate = 20'000'000.0 / (64.0 * 65.0);
+constexpr double kNgRadioTxRate = 4808.0;
+
+// nG TX resampler: 48 kHz -> 4808 Hz. Practical flat passband to ~2.1 kHz
+// (-1.1 dB at 2.17 kHz); >90 dB down by 2500 Hz with the Kaiser-windowed sinc,
+// so everything above the 2404 Hz output Nyquist is removed before decimation.
+constexpr double kNgTxResamplerCutoff = 0.92;
+constexpr int kNgTxResamplerHalfTaps = 64;
+
+// nG TX pacing/framing recipe (vendor guide §9).
+constexpr size_t kNgTxBlockBytes = 48;      // 10 ms at 4808 B/s
+constexpr size_t kNgTxMaxWriteBytes = 96;   // at most 20 ms written per pump
+constexpr double kNgTxMaxLeadSec = 0.040;   // cap audio queued ahead of the radio
+constexpr size_t kNgTxPreambleBytes = 720;  // ~150 ms of 0x80 (15 blocks)
+constexpr size_t kNgTxTailBytes = 288;      // ~60 ms of 0x80 (6 blocks)
 
 inline float U8ToFloat(uint8_t v)
 {
@@ -50,6 +80,12 @@ public:
         size_t i = 0;
         while (i < n) {
             if (audio_) {
+                if (echoPending_) {
+                    while (i < n && audio_ && echoPending_) {
+                        AudioByte(p[i++], onAudio);
+                    }
+                    continue;
+                }
                 size_t j = i;
                 while (j < n && p[j] != ';') {
                     ++j;
@@ -68,9 +104,17 @@ public:
             const char c = char(p[i++]);
             if (c == ';') {
                 if (!frame_.empty()) {
-                    onFrame(frame_ + ';');
+                    const std::string f = frame_ + ';';
+                    frame_.clear();
+                    if (echoPending_ && (f == "UA0;" || f == "UA1;" || f == "UA2;")) {
+                        echoPending_ = false; // post-TX echo before the audio stream
+                        echoHold_.clear();
+                    } else {
+                        onFrame(f);
+                    }
+                } else {
+                    frame_.clear();
                 }
-                frame_.clear();
             } else {
                 frame_.push_back(c);
                 if (frame_ == "US") {
@@ -83,16 +127,97 @@ public:
         }
     }
 
+    // nG can echo UA1;/UA2; after TX either before US or in the middle of the
+    // resumed audio stream. For `windowBytes` raw audio bytes after unkey, hold
+    // back bytes that continue a UA echo and swallow the echo without ending
+    // the audio segment. Mismatched held bytes are emitted unchanged as audio.
+    void ArmNgEcho(size_t windowBytes = 12000)
+    {
+        echoPending_ = true;
+        echoLeft_ = windowBytes;
+        echoHold_.clear();
+    }
+
     void Reset()
     {
         audio_ = false;
         frame_.clear();
+        echoPending_ = false;
+        echoLeft_ = 0;
+        echoHold_.clear();
     }
 
 private:
     static constexpr size_t kMaxFrame = 64;
+
+    template <typename OnAudio>
+    static void EmitAudio(const char* bytes, size_t count, OnAudio&& onAudio)
+    {
+        if (count == 0) {
+            return;
+        }
+        if (count == 1) {
+            const uint8_t b = uint8_t(bytes[0]);
+            onAudio(&b, 1);
+        } else {
+            const auto* p = reinterpret_cast<const uint8_t*>(bytes);
+            onAudio(p, count);
+        }
+    }
+
+    template <typename OnAudio>
+    void FlushEchoHold(OnAudio&& onAudio)
+    {
+        if (!echoHold_.empty()) {
+            EmitAudio(echoHold_.data(), echoHold_.size(), onAudio);
+            echoHold_.clear();
+        }
+    }
+
+    template <typename OnAudio>
+    void AudioByte(uint8_t b, OnAudio&& onAudio)
+    {
+        if (echoLeft_ > 0) {
+            --echoLeft_;
+        }
+        if (echoPending_ && echoLeft_ == 0) {
+            FlushEchoHold(onAudio);
+            echoPending_ = false;
+        }
+        if (echoPending_) {
+            if (echoHold_.empty()) {
+                if (b == 'U') {
+                    echoHold_.push_back(char(b));
+                    return;
+                }
+            } else {
+                const std::string next = echoHold_ + char(b);
+                if (next == "UA0;" || next == "UA1;" || next == "UA2;") {
+                    echoHold_.clear();
+                    echoPending_ = false; // one echo expected; audio mode continues
+                    return;
+                }
+                if (next == "U" || next == "UA" || next == "UA0" || next == "UA1"
+                    || next == "UA2") {
+                    echoHold_ = next;
+                    return;
+                }
+                FlushEchoHold(onAudio);
+                // A mismatched byte is ordinary audio/stream data.
+            }
+        }
+        if (b == ';') {
+            audio_ = false; // ';' closes the stream
+        } else {
+            EmitAudio(reinterpret_cast<const char*>(&b), 1, onAudio);
+        }
+    }
+
     bool audio_ = false;
     std::string frame_;
+    bool echoPending_ = false;
+    size_t echoLeft_ = 0;
+    std::string echoHold_;
 };
 
 // Splits the byte stream from the CAT client into ';'-terminated commands.

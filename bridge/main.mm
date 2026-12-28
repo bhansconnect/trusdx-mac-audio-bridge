@@ -35,6 +35,8 @@ void Usage()
         "  --port PATH        radio serial port (default: first /dev/cu.wchusbserial*)\n"
         "  --cat PATH         CAT pseudo-terminal link for WSJT-X (default /tmp/trusdx-cat)\n"
         "  --speaker          keep the radio's speaker on while streaming\n"
+        "  --firmware MODE    radio firmware profile: classic (2.00x) or ng (nG0.256+);\n"
+        "                     defaults to the menu setting (classic if unset)\n"
         "  --tx-gain X        scale transmit audio (default 1.0)\n"
         "  --tx-timeout SEC   force RX after this long keyed (default 180)\n"
         "  --rx-rate HZ       nominal radio receive sample rate (default 7812.5)\n"
@@ -60,7 +62,8 @@ void BadValue(const char* option, const char* text, const char* expected)
 }
 
 // Returns false (after printing usage) on a bad argument.
-bool ParseArgs(int argc, char** argv, trusdx::Options* options, bool* headless)
+bool ParseArgs(int argc, char** argv, trusdx::Options* options, bool* headless,
+    bool* firmwareExplicit = nullptr)
 {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -79,6 +82,20 @@ bool ParseArgs(int argc, char** argv, trusdx::Options* options, bool* headless)
             options->catLink = value();
         } else if (arg == "--speaker") {
             options->speaker = true;
+        } else if (arg == "--firmware") {
+            const char* text = value();
+            const std::string mode = text;
+            if (mode == "classic") {
+                options->firmware = trusdx::Firmware::Classic;
+            } else if (mode == "ng") {
+                options->firmware = trusdx::Firmware::Ng;
+            } else {
+                BadValue("--firmware", text, "classic or ng");
+                return false;
+            }
+            if (firmwareExplicit) {
+                *firmwareExplicit = true;
+            }
         } else if (arg == "--tx-gain") {
             const char* text = value();
             double v;
@@ -160,6 +177,7 @@ private:
 
 NSString* const kAutoStartKey = @"StartBridgeAtLaunch";
 NSString* const kSpeakerKey = @"RadioSpeakerOn";
+NSString* const kNgFirmwareKey = @"NgFirmware";
 NSString* const kVerboseKey = @"VerboseLogging";
 
 NSString* LogPath()
@@ -180,15 +198,19 @@ NSString* LogPath()
     NSMenuItem* _audioLine;
     NSMenuItem* _toggle;
     NSMenuItem* _speaker;
+    NSMenuItem* _ng;
     NSMenuItem* _login;
     NSMenuItem* _verbose;
     NSTimer* _timer;
+    bool _firmwareExplicit;
 }
 
 - (instancetype)initWithOptions:(const trusdx::Options&)options
+                   firmwareExplicit:(BOOL)firmwareExplicit
 {
     if ((self = [super init])) {
         _options = options;
+        _firmwareExplicit = firmwareExplicit;
     }
     return self;
 }
@@ -196,8 +218,13 @@ NSString* LogPath()
 - (void)applicationDidFinishLaunching:(NSNotification*)note
 {
     NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
-    [defaults registerDefaults:@{kAutoStartKey : @YES, kSpeakerKey : @NO, kVerboseKey : @NO}];
+    [defaults registerDefaults:@{kAutoStartKey : @YES, kSpeakerKey : @NO,
+                                 kNgFirmwareKey : @NO, kVerboseKey : @NO}];
     _options.verbose = _options.verbose || [defaults boolForKey:kVerboseKey];
+    if (!_firmwareExplicit) {
+        _options.firmware = [defaults boolForKey:kNgFirmwareKey]
+            ? trusdx::Firmware::Ng : trusdx::Firmware::Classic;
+    }
 
     _item = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
 
@@ -222,6 +249,10 @@ NSString* LogPath()
                                action:@selector(toggleSpeaker:)
                         keyEquivalent:@""];
     _speaker.target = self;
+    _ng = [menu addItemWithTitle:@"nG Firmware"
+                          action:@selector(toggleNgFirmware:)
+                   keyEquivalent:@""];
+    _ng.target = self;
     _login = [menu addItemWithTitle:@"Open at Login" action:@selector(toggleLogin:) keyEquivalent:@""];
     _login.target = self;
     _verbose = [menu addItemWithTitle:@"Verbose Logging"
@@ -286,6 +317,21 @@ NSString* LogPath()
     [defaults setBool:on forKey:kSpeakerKey];
     // Switch in place: restarting would replace the CAT pty under a connected client.
     _runner.SetSpeaker(on || _options.speaker);
+    [self refresh];
+}
+
+- (void)toggleNgFirmware:(id)sender
+{
+    NSUserDefaults* defaults = NSUserDefaults.standardUserDefaults;
+    const bool ng = _options.firmware != trusdx::Firmware::Ng;
+    _options.firmware = ng ? trusdx::Firmware::Ng : trusdx::Firmware::Classic;
+    [defaults setBool:ng forKey:kNgFirmwareKey];
+    // Serial framing and the TX resampler are fixed when the bridge starts, so
+    // restart it to apply the profile (the CAT pty is recreated at the same path).
+    if (_runner.Running()) {
+        _runner.Stop();
+        [self startBridge];
+    }
     [self refresh];
 }
 
@@ -415,6 +461,9 @@ NSString* LogPath()
     _speaker.state = [NSUserDefaults.standardUserDefaults boolForKey:kSpeakerKey]
         ? NSControlStateValueOn
         : NSControlStateValueOff;
+    _ng.state = _options.firmware == trusdx::Firmware::Ng
+        ? NSControlStateValueOn
+        : NSControlStateValueOff;
     _login.state = SMAppService.mainAppService.status == SMAppServiceStatusEnabled
         ? NSControlStateValueOn
         : NSControlStateValueOff;
@@ -427,7 +476,8 @@ int main(int argc, char** argv)
 {
     trusdx::Options options;
     bool headless = false;
-    if (!ParseArgs(argc, argv, &options, &headless)) {
+    bool firmwareExplicit = false;
+    if (!ParseArgs(argc, argv, &options, &headless, &firmwareExplicit)) {
         return 2;
     }
     std::signal(SIGPIPE, SIG_IGN);
@@ -445,7 +495,8 @@ int main(int argc, char** argv)
     @autoreleasepool {
         NSApplication* app = NSApplication.sharedApplication;
         app.activationPolicy = NSApplicationActivationPolicyAccessory;
-        AppDelegate* delegate = [[AppDelegate alloc] initWithOptions:options];
+        AppDelegate* delegate = [[AppDelegate alloc] initWithOptions:options
+                                                   firmwareExplicit:firmwareExplicit];
         app.delegate = delegate;
 
         // Quit cleanly on SIGTERM/SIGINT (installer, logout, kill) so the radio is unkeyed.

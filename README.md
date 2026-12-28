@@ -7,8 +7,21 @@ The radio's [CAT audio extension](https://dl2man.de/5-trusdx-details/)
 streams audio inside its USB serial link. The
 [vendor manual](https://dl2man.de/4-trusdx-manual/) specifies firmware **2.00u or
 newer** for USB audio streaming; this bridge's hardware tests used **2.00x**.
-The sustained-TX framing/rate change targets 2.00x; nG firmware uses a different
-TX rate (4808 B/s) and is not supported yet.
+Classic (the default profile) targets 2.00x. The opt-in **nG profile**
+(`--firmware ng`) targets the nG0.256+ §9 wire contract: 115200 8N1, 4808 B/s
+TX, band-limiting below 2404 Hz, 10–20 ms rate-credit pacing, ~150 ms `0x80`
+lead, ~60 ms `0x80` tail, and FIFO `;RX;UA1|UA2;` unkey. There is no reliable
+CAT firmware-version query, so the profile is selected explicitly.
+
+On-air PSK Reporter spots do not by themselves identify the nG TX consumption
+rate: with SplitMode=Fake It, WSJT-X folds the requested TxFreq into 1500-1999 Hz
+by shifting the dial (for example TxFreq 3052 Hz -> dial +1500 Hz, 1552 Hz audio),
+and ALL.TXT logs the TxFreq spinbox rather than that shifted audio. Verify the
+radio's firmware version (menu 5.1 FW) and run an on-air A/B with
+`--firmware ng`. If the radio consumes 4807.69 B/s, classic 10,472.7 B/s works
+only by ring decimation and nG mode is the in-contract path; if the radio plays
+~10,473 Hz, nG mode will underrun or play at the wrong pitch and not decode.
+Classic remains the default.
 This project turns that stream into a normal macOS audio device called **truSDX**,
 and puts CAT control on a virtual serial port so your app can use both at once.
 
@@ -110,25 +123,44 @@ easily if driven too hard.
 --port PATH        physical radio serial port (default: auto-detect; see below)
 --cat PATH         CAT link path (default /tmp/trusdx-cat)
 --speaker          keep the radio's speaker on while streaming (UA1 instead of UA2)
+--firmware MODE    radio firmware profile: classic (2.00x) or ng (nG0.256+); overrides the menu setting
 --tx-gain X        scale transmit audio (default 1.0)
 --tx-timeout SEC   force RX after this long keyed (default 180)
 --rx-rate HZ       nominal radio receive sample rate (default 7812.5)
 -v, --verbose      log virtual CAT reads/writes, radio CAT and periodic stats
 ```
 
-`--tx-gain` and `--rx-rate` must be numbers greater than zero, and `--tx-timeout`
-whole seconds from 1 to 86400. An invalid value prints an error and the usage
-text, and the bridge exits with status 2.
+`--tx-gain` and `--rx-rate` must be numbers greater than zero, `--tx-timeout`
+whole seconds from 1 to 86400, and `--firmware` either `classic` or `ng`. An
+invalid value prints an error and the usage text, and the bridge exits with
+status 2.
+
+Firmware selection is explicit: there is no reliable CAT firmware-version query.
+DL2MAN's ARDOP client selects classic vs nG explicitly, and the optional `AG0;`
+silence probe is not implemented here. In the menu-bar app, the **nG Firmware**
+checkbox toggles the profile; the choice is saved in `NSUserDefaults`
+(`NgFirmware`) and used on later launches (including Open at Login). A
+`--firmware` command-line option overrides the saved choice for that launch, and
+toggling while the bridge is running restarts it so the framing and TX resampler
+change takes effect (the CAT pty is recreated at the same path). Headless runs
+use `--firmware` only, defaulting to classic. The nG profile also does not
+auto-send the optional, unacknowledged, non-persisted level/filter setters
+(`GT2;`, `AG0nn;`, `FLn;`); set those on the radio or over CAT separately if
+wanted.
 
 Autodetection selects the first `/dev/cu.wchusbserial*` match, falling back to
 the first `/dev/cu.usbserial*` match. It does not probe devices to identify the
 radio. Use `--port PATH` for another device name or to select a specific radio.
-The physical port uses 115200 baud, 8N2, no hardware flow control, DTR high and
-RTS low. Two stop bits leave ~9% headroom on the byte stream (10,472.7 B/s).
-The CAT pseudo-terminal does not expose those hardware control lines.
+The physical port uses 115200 baud, no hardware flow control, DTR high and
+RTS low. Classic uses 8N2, so the extra idle bit paces TX at 115200/11 =
+10,472.7 B/s (~9% headroom); nG uses 8N1 as §9 specifies and paces TX to
+4808 B/s in software (~58% headroom at the true 113,636 Bd crystal). The CAT
+pseudo-terminal does not expose those hardware control lines.
 
 The menu-bar **Verbose Logging** checkbox enables the same diagnostics immediately,
 without restarting the bridge, and remembers the setting for future launches.
+**nG Firmware** remembers its setting too; it restarts a running bridge because
+the serial framing and TX resampler are fixed at bridge start.
 Use **Show Log** to open `~/Library/Logs/trusdx-bridge.log`. Terminal/headless runs
 write logs to stderr. CAT events are logged as they occur; statistics are logged
 approximately every ten seconds while verbose logging is enabled.
@@ -169,15 +201,57 @@ On receive, the radio sends `US` followed by unsigned 8-bit samples at a nominal
 48 kHz, adjusting the conversion rate to follow the radio clock while targeting
 about 80 ms of buffered audio.
 
-On transmit (2.00x), the bridge captures 48 kHz float audio and resamples to
-10,472.7 Hz, sending unsigned 8-bit samples in 512-byte blocks. Its encoding and block
-handling follow the
+On transmit (classic 2.00x), the bridge captures 48 kHz float audio and resamples
+to 10,472.7 Hz, sending unsigned 8-bit samples in 512-byte blocks. Its encoding
+and block handling follow the
 [vendor reference bridge](https://dl2man.de/wp-content/uploads/2022/01/wp.php/trusdx-audio.zip):
 reset the capture buffer and resampler on TX, discard the first resampled block,
 omit the host `US` marker, and generate no silence filler. Float samples are
 clamped and converted to signed 16-bit values, then encoded as
 `128 + sample // 256` with floor division. Sample value `0x3B` is replaced with
 `0x3A` because a semicolon would terminate the stream.
+
+### nG profile (`--firmware ng`)
+
+The documented nG0.256+ §9 contract differs from classic 2.00x:
+
+- **Rate and framing:** 115200 8N1. The radio consumes one transmit byte per
+  20 MHz/(64×65) = 4807.69 Hz hardware slot; the host paces **4808 B/s** (one
+  byte above the slot rate so the 256-byte ring tends to fill rather than run
+  dry). RX remains 7812.5 Hz nominal. Select this profile with `--firmware ng`
+  or the menu-bar **nG Firmware** checkbox.
+- **Band-limiting:** 48 kHz TX audio is resampled to 4808 Hz with a steeper
+  Kaiser-windowed sinc (`cutoff=0.92`, `halfTaps=64`), practical flat passband
+  to ~2.1 kHz (−1.1 dB at 2.17 kHz), >90 dB down by 2500 Hz (>100 dB at
+  3000 Hz), so content above the 2404 Hz output Nyquist is removed before
+  conversion. Keep TxFreq ≤ ~2000 Hz (FT8's 8 tones span 43.75 Hz). The radio
+  does not filter TX audio. `0x3B` is still mapped to `0x3A`.
+- **Lead/pacing:** TX starts with ~150 ms of `0x80` (the radio stays silent
+  until 128 bytes ≈27 ms are buffered), then 10 ms (48 B) pieces are written
+  under a rate-credit pacer that meters before writing and caps queued audio at
+  ~40 ms ahead (at most 96 B per write, never 512-byte bursts). Capture gaps
+  are filled with `0x80` to keep the slot stream alive.
+- **Tail/FIFO unkey:** on unkey or timeout, capture stops, ~60 ms of `0x80` is
+  appended through the pacer, then `;`, the client's unkey (`RX;`), and
+  `UA1;`/`UA2;` (speaker option) are written directly behind the audio in FIFO
+  order, with no 200/10 ms host sleeps, no `UA0;`, and no classic recovery
+  cycle. This targets the nG last-audio-byte → first-RX-byte dead time of
+  ≤150 ms.
+- **Fast RX confirmation:** after `UA1;`/`UA2;`, the bridge checks quickly for
+  resumed receive bytes and retries the receive stream (`UA2;`/`UA1;` first,
+  then `RX;` + mode, up to four attempts) before the existing watchdog fallback.
+  An `E;` reply during TX (streaming off / microphone path) aborts feeding and
+  sends `;RX;UA1|UA2;`.
+- **Echo/parser handling:** nG may echo `UA1;`/`UA2;` before or inside the
+  resumed receive stream. The parser swallows that echo during a ~1.5 s
+  (12,000-byte) post-TX window so audio resumes on `US`, and internal
+  `UA*`/`E;`/`?;` replies are never leaked to the virtual CAT port.
+
+If a radio implements §9's 256-byte drop-newest ring at 4807.69 B/s, the classic
+10,472.7 B/s stream overfeeds it: the ring accepts ~46% and drops ~54% of bytes,
+and content above 2404 Hz aliases (for example, 3 kHz folds to ~1807.7 Hz).
+The nG profile is the in-contract alternative. This is a contract-compliance
+fix, not a claim that the classic stream fails to decode on every nG build.
 
 ### CAT handling
 
@@ -215,7 +289,7 @@ previous one.
 
 ### TX-to-RX handoff and recovery
 
-To unkey an active transmission, the bridge stops accepting capture samples,
+For the classic profile: to unkey an active transmission, the bridge stops accepting capture samples,
 waits 200 ms for the last audio block, writes `;` separately, waits 10 ms, then
 writes the client's RX command (or `RX;` for a timeout/shutdown). A 512-byte
 block takes about 48.9 ms at 115200 baud with 8N2 framing. This avoids discarding
@@ -251,6 +325,12 @@ reset after more than two seconds without samples and one second in RX, and at
 least five seconds after the previous reset started. The watchdog sends `RX;`
 before the same reset sequence. It does not cover a connection that has never
 produced any sample bytes.
+
+For the nG profile, none of this classic reset cycle is used: unkey/timeout ends
+with the paced ~60 ms `0x80` tail and FIFO `;RX;UA1|UA2;`, followed by the short
+receive confirmation/retry above. The existing two-second/one-second/five-second
+watchdog remains as a fallback and, for nG, re-asserts `RX;` + the streaming mode
+instead of sending `UA0;`.
 
 This resets the radio's serial stream, not the Core Audio device registration.
 The installed driver continues to publish the audio device when the bridge is
@@ -299,6 +379,17 @@ and the diagnosis are recorded in
   not establish sustained native WSJT-X GUI reliability or PSKReporter spotting.
   They do not establish compatibility with other firmware versions or validate
   full JS8Call/fldigi workflows.
+-- Firmware selection is explicit (`--firmware classic|ng` or the menu-bar
+  **nG Firmware** checkbox): no CAT firmware-version query is documented, and no
+  automatic probe is performed. The nG profile does not auto-send `GT2;`,
+  `AG0nn;`, or `FLn;`.
+- The nG profile is validated only against the documented nG0.256+ §9 contract
+  in fake-PTY tests and the 256-byte ring model (nG: 0 dropped bytes, max ring
+  occupancy ≤193 B; classic contrast: ~54% dropped; nG TX: ~150 ms lead,
+  ~60 ms tail, ~4808 B/s, ≤96 B writes, ~60–75 ms dead time). It has not yet been
+  validated on air with `--firmware ng`. On the currently installed nG build,
+  classic has been shown pitch-clean by on-air spots; run an on-air A/B with
+  `--firmware ng` to determine which §9 behavior that radio implements.
 - AGC is not set automatically: 2.00x accepts `AG0;` while nG uses `AG0nn;` for
   volume and `GTn;` for gain, and no CAT firmware-detection query is documented.
 - An intermittent Core Audio startup delay/hang remains unresolved. Tests saw
@@ -326,11 +417,13 @@ scripts/package.sh 0.3.0    # universal unsigned installer in dist/
 ```
 
 CI (`.github/workflows/ci.yml`) builds, tests and packages pushes to `main`,
-`v*` tags, pull requests and manual runs. Both test suites run without a physical
-radio or Core Audio I/O: the session suite uses the real bridge with a fake PTY
-radio and controlled capture. The package script verifies that both app and
-driver contain arm64 and x86_64 binaries. The unsigned `.pkg` is attached to the
-workflow run; tag builds also publish it as a GitHub Release after tests pass.
+`v*` tags, pull requests and manual runs. All test suites run without a physical
+radio or Core Audio I/O: the classic session/recovery/long-TX suites and the nG
+suite use the real bridge with a fake PTY radio and controlled capture; the nG
+suite also runs the documented 256-byte drop-newest ring model and band-limit
+checks. The package script verifies that both app and driver contain arm64 and
+x86_64 binaries. The unsigned `.pkg` is attached to the workflow run; tag builds
+also publish it as a GitHub Release after tests pass.
 
 For a new release, update the CMake project version, commit and push the intended
 changes, then tag that commit with a new version. For example (choose an unused

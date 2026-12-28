@@ -123,7 +123,7 @@ endforeach()
 # ---- tests ------------------------------------------------------------------
 
 enable_testing()
-add_executable(trusdx_tests tests/test_main.cpp)
+add_executable(trusdx_tests tests/test_main.cpp bridge/Ports.cpp)
 target_link_libraries(trusdx_tests PRIVATE bridge_core)
 add_test(NAME trusdx_tests COMMAND trusdx_tests)
 
@@ -149,3 +149,10 @@ add_executable(trusdx_recovery_tests
 target_link_libraries(trusdx_recovery_tests PRIVATE bridge_core)
 add_test(NAME trusdx_recovery_tests COMMAND trusdx_recovery_tests)
 set_tests_properties(trusdx_recovery_tests PROPERTIES TIMEOUT 60)
+
+# nG profile: fake-PTY session (pacing/lead/tail/FIFO/dead time/echo/E; abort),
+# documented 256-B drop-newest ring model (nG 0 drops, classic >50% drops), UA1.
+add_executable(trusdx_ng_tests tests/test_ng_tx.cpp bridge/Bridge.cpp bridge/Ports.cpp)
+target_link_libraries(trusdx_ng_tests PRIVATE bridge_core)
+add_test(NAME trusdx_ng_tests COMMAND trusdx_ng_tests)
+set_tests_properties(trusdx_ng_tests PROPERTIES TIMEOUT 90)
