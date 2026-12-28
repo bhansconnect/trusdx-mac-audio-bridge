@@ -30,6 +30,10 @@ ExternalProject_Add(libASPL_ext
   SOURCE_DIR ${LIBASPL_SOURCE}
   INSTALL_DIR ${LIBASPL_PREFIX}
   LIST_SEPARATOR |
+  # libASPL v3.1.2's add_custom_command (CMP0175) produces an invalid
+  # build.ninja under Ninja. Pin the external sub-build so an inherited
+  # CMAKE_GENERATOR=Ninja does not break the libASPL build.
+  CMAKE_GENERATOR "Unix Makefiles"
   CMAKE_ARGS
     -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
     -DCMAKE_BUILD_TYPE=Release
